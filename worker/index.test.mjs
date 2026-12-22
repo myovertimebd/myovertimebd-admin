@@ -47,6 +47,15 @@ const env = (db = mockDb()) => ({
   DB: db,
 });
 function cookieHeader(cookieLine) { return cookieLine.split(";")[0]; }
+
+async function makePasswordHash(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const digest = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" }, key, 256));
+  const b64url = (bytes) => Buffer.from(bytes).toString("base64url");
+  return `pbkdf2-sha256$200000$${b64url(salt)}$${b64url(digest)}`;
+}
+
 async function withMockGithub(userId = ownerId, login = ownerLogin, callback) {
   const oldFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {
@@ -141,4 +150,47 @@ test("draft approval remains explicitly unpublished", async () => {
   assert.equal(response.status, 200);
   assert.equal(result.status, "owner_approved");
   assert.equal(result.published, false);
+});
+
+
+test("owner email/password sign-in creates a secure owner session", async () => {
+  const password = "test-only-long-password";
+  const db = mockDb();
+  const vars = env(db);
+  vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+  vars.ADMIN_PASSWORD_HASH = await makePasswordHash(password);
+  const response = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "MyOvertimeBD@gmail.com", password }),
+  }), vars);
+  assert.equal(response.status, 200);
+  const sessionCookie = response.headers.get("Set-Cookie");
+  assert.ok(sessionCookie.startsWith("__Host-admin_session="));
+  assert.ok(sessionCookie.includes("HttpOnly"));
+  assert.ok(sessionCookie.includes("Secure"));
+  const me = await worker.fetch(new Request(`${origin}/auth/me`, { headers: { Cookie: cookieHeader(sessionCookie) } }), vars);
+  assert.deepEqual(await me.json().then(({ login }) => ({ login })), { login: ownerLogin });
+});
+
+test("password sign-in enforces same-origin and rejects unknown owner credentials", async () => {
+  const vars = env();
+  vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+  vars.ADMIN_PASSWORD_HASH = await makePasswordHash("test-only-long-password");
+  const wrongOrigin = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: "https://evil.example", "Content-Type": "application/json" }, body: "{}",
+  }), vars);
+  assert.equal(wrongOrigin.status, 403);
+  const wrongPassword = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "intruder@example.com", password: "wrong-password" }),
+  }), vars);
+  assert.equal(wrongPassword.status, 401);
+});
+
+test("logout clears the app session cookie", async () => {
+  const response = await worker.fetch(new Request(`${origin}/auth/logout`, {
+    method: "POST", headers: { Origin: origin, Cookie: `__Host-admin_session=${await session()}` },
+  }), env());
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Set-Cookie"), /__Host-admin_session=.*Max-Age=0/);
 });

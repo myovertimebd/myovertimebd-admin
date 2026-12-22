@@ -73,6 +73,53 @@ function randomState() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return base64url(bytes);
 }
+async function verifyPasswordHash(password, encoded) {
+  if (typeof encoded !== "string") return false;
+  const [scheme, iterationsText, saltText, digestText, extra] = encoded.split("$");
+  const iterations = Number(iterationsText);
+  if (scheme !== "pbkdf2-sha256" || extra !== undefined || !Number.isInteger(iterations) || iterations < 200000 || iterations > 600000 || !saltText || !digestText) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: decodeBase64url(saltText), iterations, hash: "SHA-256" }, key, 256);
+    const actual = new Uint8Array(bits);
+    const expected = decodeBase64url(digestText);
+    if (actual.length !== expected.length) return false;
+    let mismatch = 0;
+    for (let i = 0; i < actual.length; i++) mismatch |= actual[i] ^ expected[i];
+    return mismatch === 0;
+  } catch { return false; }
+}
+async function passwordLogin(request, env) {
+  if (!exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
+  if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD_HASH || !env.SESSION_SECRET) return json({ error: "Email/password sign-in is not configured" }, 503);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Invalid request" }, 400); }
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  if (!email || !password || password.length > 1024) return json({ error: "Email and password are required" }, 400);
+  const now = Math.floor(Date.now() / 1000);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ipMac = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(env.SESSION_SECRET), enc.encode(ip)));
+  const ipHash = base64url(ipMac);
+  try {
+    await env.DB.prepare("DELETE FROM auth_login_attempts WHERE window_started < ?").bind(now - 86400).run();
+    const attempt = await env.DB.prepare("SELECT attempts, window_started, locked_until FROM auth_login_attempts WHERE ip_hash = ?").bind(ipHash).first();
+    if (attempt?.locked_until > now) return json({ error: "Too many attempts. Try again in 15 minutes." }, 429);
+    const passwordValid = await verifyPasswordHash(password, env.ADMIN_PASSWORD_HASH);
+    if (email !== env.ADMIN_EMAIL.trim().toLowerCase() || !passwordValid) {
+      const attempts = !attempt || attempt.window_started < now - 900 ? 1 : Number(attempt.attempts) + 1;
+      const windowStarted = attempts === 1 ? now : attempt.window_started;
+      const lockedUntil = attempts >= 5 ? now + 900 : 0;
+      await env.DB.prepare("INSERT INTO auth_login_attempts (ip_hash, attempts, window_started, locked_until) VALUES (?, ?, ?, ?) ON CONFLICT(ip_hash) DO UPDATE SET attempts = excluded.attempts, window_started = excluded.window_started, locked_until = excluded.locked_until").bind(ipHash, attempts, windowStarted, lockedUntil).run();
+      return json({ error: attempts >= 5 ? "Too many attempts. Try again in 15 minutes." : "Email or password is incorrect" }, attempts >= 5 ? 429 : 401);
+    }
+    await env.DB.prepare("DELETE FROM auth_login_attempts WHERE ip_hash = ?").bind(ipHash).run();
+    const session = await signSession({ id: OWNER_GITHUB_ID, login: "myovertimebd" }, env.SESSION_SECRET);
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", cookie(SESSION_COOKIE, session, SESSION_TTL_SECONDS));
+    return json({ ok: true }, 200, Object.fromEntries(headers.entries()));
+  } catch { return json({ error: "Sign-in service temporarily unavailable" }, 503); }
+}
 
 async function beginGithubLogin(request, env) {
   if (!env.GITHUB_CLIENT_ID || !env.ADMIN_ORIGIN) return json({ error: "GitHub OAuth is not configured" }, 503);
@@ -132,6 +179,7 @@ async function audit(env, actor, action, target, result = "ok") {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/auth/password/login" && request.method === "POST") return passwordLogin(request, env);
     if (url.pathname === "/auth/github" && request.method === "GET") return beginGithubLogin(request, env);
     if (url.pathname === "/auth/github/callback" && request.method === "GET") return finishGithubLogin(request, env);
     if (url.pathname === "/auth/logout" && request.method === "POST") {

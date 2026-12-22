@@ -1,3 +1,4 @@
+PRAGMA foreign_keys = ON;
 
 -- Privacy-preserving aggregate metrics only. Never store names, payroll, OT,
 -- personal entries, IP addresses, PINs, or device identifiers here.
@@ -51,3 +52,12 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_releases_status ON release_drafts(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_analytics_date ON analytics_daily(date DESC);
+
+
+-- Temporary hashed-IP login throttle; raw IPs/passwords are never stored.
+CREATE TABLE IF NOT EXISTS auth_login_attempts (
+  ip_hash TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  window_started INTEGER NOT NULL,
+  locked_until INTEGER NOT NULL DEFAULT 0
+);
