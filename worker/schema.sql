@@ -1,0 +1,54 @@
+PRAGMA foreign_keys = ON;
+
+-- Privacy-preserving aggregate metrics only. Never store names, payroll, OT,
+-- personal entries, IP addresses, PINs, or device identifiers here.
+CREATE TABLE IF NOT EXISTS analytics_daily (
+  date TEXT NOT NULL,
+  channel TEXT NOT NULL CHECK (channel IN ('pwa', 'apk', 'play', 'web')),
+  event TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+  PRIMARY KEY (date, channel, event)
+);
+
+CREATE TABLE IF NOT EXISTS release_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL CHECK (channel IN ('pwa', 'apk', 'play')),
+  version TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  artifact_key TEXT,
+  sha256 TEXT,
+  status TEXT NOT NULL CHECK (status IN ('draft', 'owner_approved', 'building', 'preview', 'published', 'failed', 'rolled_back')),
+  created_by TEXT NOT NULL,
+  approved_by TEXT,
+  approved_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (channel, version)
+);
+
+CREATE TABLE IF NOT EXISTS content_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_key TEXT NOT NULL,
+  locale TEXT NOT NULL CHECK (locale IN ('bn', 'en')),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('draft', 'owner_approved', 'published', 'archived')),
+  created_by TEXT NOT NULL,
+  approved_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Append-only by application policy; no update/delete endpoints are exposed.
+CREATE TABLE IF NOT EXISTS audit_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_releases_status ON release_drafts(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_analytics_date ON analytics_daily(date DESC);

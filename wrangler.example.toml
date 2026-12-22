@@ -1,0 +1,26 @@
+# Template only. Do not put OAuth client secrets, session secrets, or billing details here.
+name = "myovertimebd-admin"
+main = "worker/index.js"
+compatibility_date = "2026-12-15"
+workers_dev = true
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/auth/*", "/api/*"]
+
+[vars]
+# During initial validation, use the Worker preview origin. Later change both this
+# value and GitHub OAuth callback to https://admin.myovertimebd.com.
+ADMIN_ORIGIN = "https://REPLACE-WITH-WORKER-SUBDOMAIN.workers.dev"
+GITHUB_CLIENT_ID = "SET_IN_WORKER_VARIABLES"
+# Owner GitHub numeric ID is enforced in worker/index.js; it is not a credential.
+
+# Create D1, apply worker/schema.sql, then insert its real database ID here.
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "myovertimebd-admin"
+# database_id = "SET_AFTER_D1_CREATE"
+
+# Add secrets only with `wrangler secret put GITHUB_CLIENT_SECRET`
+# and `wrangler secret put SESSION_SECRET`; never put them in this file.

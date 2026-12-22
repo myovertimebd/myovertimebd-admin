@@ -1,0 +1,227 @@
+const CHANNELS = new Set(["pwa", "apk", "play"]);
+const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const OWNER_GITHUB_ID = "356320811"; // immutable numeric ID for the approved owner account
+const SESSION_COOKIE = "__Host-admin_session";
+const STATE_COOKIE = "__Host-admin_oauth_state";
+const SESSION_TTL_SECONDS = 8 * 60 * 60;
+const enc = new TextEncoder();
+
+function json(data, status = 200, extra = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extra },
+  });
+}
+function base64url(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function decodeBase64url(value) {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(normalized + "=".repeat((4 - normalized.length % 4) % 4));
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+function readCookie(request, name) {
+  const source = request.headers.get("Cookie") || "";
+  for (const part of source.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() === name) return part.slice(index + 1).trim();
+  }
+  return null;
+}
+function cookie(name, value, maxAge) {
+  return `${name}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
+}
+function clearCookie(name) {
+  return `${name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
+}
+function redirect(url, headers = {}) {
+  return new Response(null, { status: 302, headers: { Location: url, "Cache-Control": "no-store", ...headers } });
+}
+async function hmacKey(secret) {
+  if (typeof secret !== "string" || secret.length < 32) throw new Error("Session signing key is not configured");
+  return crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+async function signSession(user, secret) {
+  const payload = base64url(enc.encode(JSON.stringify({
+    sub: String(user.id), login: String(user.login), exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+  })));
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(payload)));
+  return `${payload}.${base64url(signature)}`;
+}
+async function verifySession(request, env) {
+  const token = readCookie(request, SESSION_COOKIE);
+  if (!token || !env.SESSION_SECRET) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  try {
+    const payloadBytes = decodeBase64url(parts[0]);
+    const claims = JSON.parse(new TextDecoder().decode(payloadBytes));
+    const valid = await crypto.subtle.verify("HMAC", await hmacKey(env.SESSION_SECRET), decodeBase64url(parts[1]), enc.encode(parts[0]));
+    if (!valid || claims.exp <= Math.floor(Date.now() / 1000) || String(claims.sub) !== OWNER_GITHUB_ID || typeof claims.login !== "string") return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+function exactOrigin(request, env) {
+  return Boolean(env.ADMIN_ORIGIN) && request.headers.get("Origin") === env.ADMIN_ORIGIN;
+}
+function randomState() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return base64url(bytes);
+}
+
+async function beginGithubLogin(request, env) {
+  if (!env.GITHUB_CLIENT_ID || !env.ADMIN_ORIGIN) return json({ error: "GitHub OAuth is not configured" }, 503);
+  const state = randomState();
+  const authorize = new URL("https://github.com/login/oauth/authorize");
+  authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
+  authorize.searchParams.set("redirect_uri", `${env.ADMIN_ORIGIN}/auth/github/callback`);
+  authorize.searchParams.set("scope", "read:user");
+  authorize.searchParams.set("state", state);
+  authorize.searchParams.set("allow_signup", "false");
+  return redirect(authorize.toString(), { "Set-Cookie": cookie(STATE_COOKIE, state, 300) });
+}
+
+async function finishGithubLogin(request, env) {
+  const clearState = clearCookie(STATE_COOKIE);
+  const fail = (status = 401) => json({ error: "GitHub sign-in failed; owner account was not authenticated" }, status, { "Set-Cookie": clearState });
+  if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET || !env.SESSION_SECRET || !env.ADMIN_ORIGIN) return fail(503);
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  const stateCookie = readCookie(request, STATE_COOKIE);
+  if (url.searchParams.has("error") || !code || !state || !stateCookie || state !== stateCookie) return fail(401);
+
+  try {
+    const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "MyOvertimeBD-Admin" },
+      body: JSON.stringify({ client_id: env.GITHUB_CLIENT_ID, client_secret: env.GITHUB_CLIENT_SECRET, code, redirect_uri: `${env.ADMIN_ORIGIN}/auth/github/callback` }),
+    });
+    if (!tokenResponse.ok) return fail();
+    const tokenBody = await tokenResponse.json();
+    if (typeof tokenBody.access_token !== "string") return fail();
+
+    const userResponse = await fetch("https://api.github.com/user", {
+      headers: { Authorization: `Bearer ${tokenBody.access_token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "MyOvertimeBD-Admin" },
+    });
+    if (!userResponse.ok) return fail();
+    const user = await userResponse.json();
+    if (String(user.id) !== OWNER_GITHUB_ID || typeof user.login !== "string") return fail(403);
+
+    const session = await signSession(user, env.SESSION_SECRET);
+    const headers = new Headers({ Location: env.ADMIN_ORIGIN, "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", clearState);
+    headers.append("Set-Cookie", cookie(SESSION_COOKIE, session, SESSION_TTL_SECONDS));
+    return new Response(null, { status: 302, headers });
+  } catch {
+    return fail(502);
+  }
+}
+
+async function audit(env, actor, action, target, result = "ok") {
+  await env.DB.prepare(
+    "INSERT INTO audit_events (actor, action, target, result, created_at) VALUES (?, ?, ?, ?, datetime('now'))"
+  ).bind(actor, action, target, result).run();
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/auth/github" && request.method === "GET") return beginGithubLogin(request, env);
+    if (url.pathname === "/auth/github/callback" && request.method === "GET") return finishGithubLogin(request, env);
+    if (url.pathname === "/auth/logout" && request.method === "POST") {
+      if (!exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
+      return json({ ok: true }, 200, { "Set-Cookie": clearCookie(SESSION_COOKIE) });
+    }
+    if (url.pathname === "/auth/me" && request.method === "GET") {
+      const session = await verifySession(request, env);
+      return session ? json({ login: session.login, expiresAt: session.exp }) : json({ error: "Unauthorized" }, 401);
+    }
+
+    // This Worker is same-origin with the admin UI. Never enable permissive CORS.
+    if (!url.pathname.startsWith("/api/admin/")) return env.ASSETS ? env.ASSETS.fetch(request) : json({ error: "Not found" }, 404);
+    if (request.method !== "GET" && !exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
+    const origin = request.headers.get("Origin");
+    if (origin && origin !== env.ADMIN_ORIGIN) return json({ error: "Origin not allowed" }, 403);
+
+    const claims = await verifySession(request, env);
+    if (!claims) return json({ error: "Unauthorized" }, 401);
+    const actor = claims.login;
+
+    try {
+      if (url.pathname === "/api/admin/overview" && request.method === "GET") {
+        const [analytics, releases, recentAudit] = await Promise.all([
+          env.DB.prepare("SELECT date, channel, event, SUM(count) AS count FROM analytics_daily WHERE date >= date('now', '-29 days') GROUP BY date, channel, event ORDER BY date ASC").all(),
+          env.DB.prepare("SELECT id, channel, version, notes, status, created_at, updated_at FROM release_drafts ORDER BY created_at DESC LIMIT 10").all(),
+          env.DB.prepare("SELECT id, actor, action, target, result, created_at FROM audit_events ORDER BY id DESC LIMIT 20").all(),
+        ]);
+        return json({ analytics: analytics.results, releases: releases.results, audit: recentAudit.results });
+      }
+
+      if (url.pathname === "/api/admin/releases" && request.method === "GET") {
+        const result = await env.DB.prepare("SELECT id, channel, version, notes, status, created_at, updated_at FROM release_drafts ORDER BY created_at DESC LIMIT 100").all();
+        return json({ releases: result.results });
+      }
+      if (url.pathname === "/api/admin/releases" && request.method === "POST") {
+        const body = await request.json();
+        if (!CHANNELS.has(body.channel) || !VERSION_RE.test(String(body.version || "")) || typeof body.notes !== "string" || body.notes.length > 4000) return json({ error: "Invalid channel, semantic version, or release notes" }, 400);
+        const inserted = await env.DB.prepare(
+          "INSERT INTO release_drafts (channel, version, notes, status, created_by, created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, datetime('now'), datetime('now')) RETURNING id"
+        ).bind(body.channel, body.version, body.notes, actor).first();
+        await audit(env, actor, "release.draft.create", `${body.channel}:${body.version}`);
+        return json({ id: inserted.id, status: "draft", published: false }, 201);
+      }
+
+      const approvalMatch = url.pathname.match(/^\/api\/admin\/releases\/(\d+)\/approve$/);
+      if (approvalMatch && request.method === "POST") {
+        const result = await env.DB.prepare(
+          "UPDATE release_drafts SET status = 'owner_approved', approved_by = ?, approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'draft' RETURNING id, channel, version"
+        ).bind(actor, approvalMatch[1]).first();
+        if (!result) return json({ error: "Draft not found or not approvable" }, 404);
+        await audit(env, actor, "release.draft.approve", `${result.channel}:${result.version}`);
+        return json({ ...result, status: "owner_approved", published: false });
+      }
+
+      if (url.pathname === "/api/admin/content" && request.method === "GET") {
+        const result = await env.DB.prepare("SELECT id, content_key, locale, title, body, status, created_by, approved_by, created_at, updated_at FROM content_drafts ORDER BY updated_at DESC LIMIT 100").all();
+        return json({ drafts: result.results });
+      }
+      if (url.pathname === "/api/admin/content" && request.method === "POST") {
+        const body = await request.json();
+        const key = String(body.content_key || "");
+        const locale = String(body.locale || "");
+        const title = String(body.title || "").trim();
+        const text = String(body.body || "").trim();
+        if (!/^[a-z0-9._-]{2,80}$/i.test(key) || !["bn", "en"].includes(locale) || !title || title.length > 160 || !text || text.length > 5000) return json({ error: "Invalid content key, locale, title, or body" }, 400);
+        const inserted = await env.DB.prepare(
+          "INSERT INTO content_drafts (content_key, locale, title, body, status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 'draft', ?, datetime('now'), datetime('now')) RETURNING id"
+        ).bind(key, locale, title, text, actor).first();
+        await audit(env, actor, "content.draft.create", `${key}:${locale}`);
+        return json({ id: inserted.id, status: "draft", published: false }, 201);
+      }
+
+      const contentApproval = url.pathname.match(/^\/api\/admin\/content\/(\d+)\/approve$/);
+      if (contentApproval && request.method === "POST") {
+        const result = await env.DB.prepare(
+          "UPDATE content_drafts SET status = 'owner_approved', approved_by = ?, updated_at = datetime('now') WHERE id = ? AND status = 'draft' RETURNING id, content_key, locale"
+        ).bind(actor, contentApproval[1]).first();
+        if (!result) return json({ error: "Draft not found or not approvable" }, 404);
+        await audit(env, actor, "content.draft.approve", `${result.content_key}:${result.locale}`);
+        return json({ ...result, status: "owner_approved", published: false });
+      }
+
+      if (url.pathname === "/api/admin/audit" && request.method === "GET") {
+        const result = await env.DB.prepare("SELECT id, actor, action, target, result, created_at FROM audit_events ORDER BY id DESC LIMIT 200").all();
+        return json({ events: result.results });
+      }
+      return json({ error: "Not found" }, 404);
+    } catch {
+      return json({ error: "Internal service error" }, 500);
+    }
+  },
+};
