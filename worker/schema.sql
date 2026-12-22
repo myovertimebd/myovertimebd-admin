@@ -1,4 +1,3 @@
-PRAGMA foreign_keys = ON;
 
 -- Privacy-preserving aggregate metrics only. Never store names, payroll, OT,
 -- personal entries, IP addresses, PINs, or device identifiers here.
