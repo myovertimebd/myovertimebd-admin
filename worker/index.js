@@ -1,3 +1,5 @@
+import { districtFromCf, DISTRICT_BN } from "./districts.js";
+
 const CHANNELS = new Set(["pwa", "apk", "play"]);
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const OWNER_GITHUB_ID = "356320811"; // immutable numeric ID for the approved owner account
@@ -5,6 +7,91 @@ const SESSION_COOKIE = "__Host-admin_session";
 const STATE_COOKIE = "__Host-admin_oauth_state";
 const SESSION_TTL_SECONDS = 8 * 60 * 60;
 const enc = new TextEncoder();
+
+// ---- Public app endpoints (/api/public/*) ----------------------------------
+// Called by the web app and the APK. They never read cookies or sessions and
+// return only information that is meant for every user, so any origin may call them.
+const NOTICE_KEY = "app-notice";
+const INSTALL_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const PUBLIC_CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Max-Age": "86400",
+};
+function compareVersions(a, b) {
+  const pa = String(a).split(/[-+]/)[0].split(".").map(Number);
+  const pb = String(b).split(/[-+]/)[0].split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+// Calendar day in Bangladesh (UTC+6), optionally shifted by whole days.
+function bdDay(offsetDays = 0, now = Date.now()) {
+  return new Date(now + 6 * 3600 * 1000 + offsetDays * 86400 * 1000).toISOString().slice(0, 10);
+}
+async function publicAppConfig(env) {
+  const [released, notices] = await Promise.all([
+    env.DB.prepare("SELECT channel, version, notes, updated_at FROM release_drafts WHERE status = ? ORDER BY updated_at DESC LIMIT 60").bind("published").all(),
+    env.DB.prepare("SELECT id, locale, title, body, updated_at FROM content_drafts WHERE status = ? AND content_key = ? ORDER BY updated_at DESC, id DESC LIMIT 5").bind("published", NOTICE_KEY).all(),
+  ]);
+  const releases = {};
+  for (const row of released.results || []) {
+    if (!CHANNELS.has(row.channel) || !VERSION_RE.test(String(row.version))) continue;
+    if (!releases[row.channel] || compareVersions(row.version, releases[row.channel].version) > 0) {
+      releases[row.channel] = { version: row.version, notes: String(row.notes || "").slice(0, 600), at: row.updated_at };
+    }
+  }
+  return json({
+    releases,
+    notices: (notices.results || []).map((n) => ({ id: n.id, locale: n.locale, title: n.title, body: String(n.body || "").slice(0, 1500), at: n.updated_at })),
+  }, 200, PUBLIC_CORS);
+}
+async function publicPing(request, env) {
+  let body;
+  try {
+    const text = await request.text();
+    if (text.length > 400) return json({ error: "Invalid request" }, 400, PUBLIC_CORS);
+    body = JSON.parse(text);
+  } catch { return json({ error: "Invalid request" }, 400, PUBLIC_CORS); }
+  const id = String(body?.id || "");
+  const channel = String(body?.channel || "");
+  const version = String(body?.version || "");
+  if (!INSTALL_ID_RE.test(id) || !CHANNELS.has(channel) || version.length > 24 || !VERSION_RE.test(version)) return json({ error: "Invalid request" }, 400, PUBLIC_CORS);
+
+  // Only a one-way digest of the random install id is stored; the IP address is never read or stored.
+  const installKey = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(id)))).slice(0, 32);
+  const place = districtFromCf(request.cf);
+  const today = bdDay();
+  const result = await env.DB.prepare(
+    "INSERT INTO app_installs (install_key, channel, version, district, country, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(install_key) DO UPDATE SET channel = excluded.channel, version = excluded.version, " +
+    "district = CASE WHEN excluded.district = 'unknown' THEN app_installs.district ELSE excluded.district END, " +
+    "country = CASE WHEN excluded.country = '' THEN app_installs.country ELSE excluded.country END, " +
+    "last_seen = excluded.last_seen WHERE app_installs.last_seen < excluded.last_seen"
+  ).bind(installKey, channel, version, place.district, place.country, today, today).run();
+  // First check-in of the day for this install: add one to the daily aggregate (used by the trend numbers).
+  if (Number(result?.meta?.changes) > 0) {
+    try {
+      await env.DB.prepare(
+        "INSERT INTO analytics_daily (date, channel, event, count) VALUES (?, ?, 'active', 1) ON CONFLICT(date, channel, event) DO UPDATE SET count = analytics_daily.count + 1"
+      ).bind(today, channel).run();
+    } catch { /* the aggregate is best-effort; the install row above is the source of truth */ }
+  }
+  return json({ ok: true }, 200, PUBLIC_CORS);
+}
+async function handlePublic(request, env, url) {
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: PUBLIC_CORS });
+  try {
+    if (url.pathname === "/api/public/app-config" && request.method === "GET") return await publicAppConfig(env);
+    if (url.pathname === "/api/public/ping" && request.method === "POST") return await publicPing(request, env);
+    return json({ error: "Not found" }, 404, PUBLIC_CORS);
+  } catch {
+    return json({ error: "Service temporarily unavailable" }, 503, PUBLIC_CORS);
+  }
+}
 
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
@@ -191,7 +278,10 @@ export default {
       return session ? json({ login: session.login, expiresAt: session.exp }) : json({ error: "Unauthorized" }, 401);
     }
 
-    // This Worker is same-origin with the admin UI. Never enable permissive CORS.
+    // Public, read-only app endpoints. They are handled before (and separately from) the admin API.
+    if (url.pathname.startsWith("/api/public/")) return handlePublic(request, env, url);
+
+    // The admin API is same-origin with the admin UI. Never enable permissive CORS here.
     if (!url.pathname.startsWith("/api/admin/")) return env.ASSETS ? env.ASSETS.fetch(request) : json({ error: "Not found" }, 404);
     if (request.method !== "GET" && !exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
     const origin = request.headers.get("Origin");
@@ -209,6 +299,26 @@ export default {
           env.DB.prepare("SELECT id, actor, action, target, result, created_at FROM audit_events ORDER BY id DESC LIMIT 20").all(),
         ]);
         return json({ analytics: analytics.results, releases: releases.results, audit: recentAudit.results });
+      }
+
+      if (url.pathname === "/api/admin/users" && request.method === "GET") {
+        const today = bdDay(), week = bdDay(-6), month = bdDay(-29);
+        const [totals, byChannel, byVersion, byDistrict, daily] = await Promise.all([
+          env.DB.prepare("SELECT COUNT(*) AS total, COALESCE(SUM(last_seen = ?), 0) AS today, COALESCE(SUM(last_seen >= ?), 0) AS week, COALESCE(SUM(last_seen >= ?), 0) AS month, COALESCE(SUM(first_seen = ?), 0) AS new_today FROM app_installs").bind(today, week, month, today).first(),
+          env.DB.prepare("SELECT channel, COUNT(*) AS total, COALESCE(SUM(last_seen >= ?), 0) AS active FROM app_installs GROUP BY channel ORDER BY total DESC").bind(month).all(),
+          env.DB.prepare("SELECT version, channel, COUNT(*) AS total FROM app_installs WHERE last_seen >= ? GROUP BY version, channel ORDER BY total DESC LIMIT 30").bind(month).all(),
+          env.DB.prepare("SELECT district, COUNT(*) AS total, COALESCE(SUM(last_seen >= ?), 0) AS active FROM app_installs GROUP BY district ORDER BY total DESC, district ASC LIMIT 80").bind(month).all(),
+          env.DB.prepare("SELECT date, SUM(count) AS count FROM analytics_daily WHERE event = 'active' AND date >= ? GROUP BY date ORDER BY date ASC").bind(month).all(),
+        ]);
+        const total = Number(totals?.total) || 0, activeMonth = Number(totals?.month) || 0;
+        return json({
+          day: today,
+          totals: { total, today: Number(totals?.today) || 0, week: Number(totals?.week) || 0, month: activeMonth, inactive: Math.max(0, total - activeMonth), newToday: Number(totals?.new_today) || 0 },
+          channels: byChannel.results || [],
+          versions: byVersion.results || [],
+          districts: (byDistrict.results || []).map((d) => ({ ...d, name: DISTRICT_BN[d.district] || d.district })),
+          daily: daily.results || [],
+        });
       }
 
       if (url.pathname === "/api/admin/releases" && request.method === "GET") {
@@ -233,6 +343,19 @@ export default {
         if (!result) return json({ error: "Draft not found or not approvable" }, 404);
         await audit(env, actor, "release.draft.approve", `${result.channel}:${result.version}`);
         return json({ ...result, status: "owner_approved", published: false });
+      }
+
+      // Publishing is a separate, explicit owner action after approval. A published release is what
+      // the app's update prompt reads; it does NOT build or upload anything by itself.
+      const releaseAction = url.pathname.match(/^\/api\/admin\/releases\/(\d+)\/(publish|withdraw)$/);
+      if (releaseAction && request.method === "POST") {
+        const publish = releaseAction[2] === "publish";
+        const result = await env.DB.prepare(
+          "UPDATE release_drafts SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ? RETURNING id, channel, version"
+        ).bind(publish ? "published" : "rolled_back", releaseAction[1], publish ? "owner_approved" : "published").first();
+        if (!result) return json({ error: publish ? "Release not found or not approved yet" : "Release not found or not published" }, 404);
+        await audit(env, actor, publish ? "release.publish" : "release.withdraw", `${result.channel}:${result.version}`);
+        return json({ ...result, status: publish ? "published" : "rolled_back", published: publish });
       }
 
       if (url.pathname === "/api/admin/content" && request.method === "GET") {
@@ -261,6 +384,18 @@ export default {
         if (!result) return json({ error: "Draft not found or not approvable" }, 404);
         await audit(env, actor, "content.draft.approve", `${result.content_key}:${result.locale}`);
         return json({ ...result, status: "owner_approved", published: false });
+      }
+
+      // Only in-app notices can be published; website announcements have no publishing pipeline yet.
+      const contentAction = url.pathname.match(/^\/api\/admin\/content\/(\d+)\/(publish|archive)$/);
+      if (contentAction && request.method === "POST") {
+        const publish = contentAction[2] === "publish";
+        const result = await env.DB.prepare(
+          "UPDATE content_drafts SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ? AND content_key = ? RETURNING id, content_key, locale"
+        ).bind(publish ? "published" : "archived", contentAction[1], publish ? "owner_approved" : "published", NOTICE_KEY).first();
+        if (!result) return json({ error: publish ? "Notice not found or not approved yet" : "Notice not found or not published" }, 404);
+        await audit(env, actor, publish ? "notice.publish" : "notice.archive", `${result.content_key}:${result.locale}:${result.id}`);
+        return json({ ...result, status: publish ? "published" : "archived", published: publish });
       }
 
       if (url.pathname === "/api/admin/audit" && request.method === "GET") {

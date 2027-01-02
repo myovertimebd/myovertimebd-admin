@@ -194,3 +194,155 @@ test("logout clears the app session cookie", async () => {
   assert.equal(response.status, 200);
   assert.match(response.headers.get("Set-Cookie"), /__Host-admin_session=.*Max-Age=0/);
 });
+
+// ---- App control: public endpoints, publishing and user counts ----
+import { districtFromCf, DISTRICTS } from "./districts.js";
+
+// Small in-memory stand-in for D1 that understands only the statements used by these routes.
+function appDb(seed = {}) {
+  const state = { installs: new Map(), daily: new Map(), releases: seed.releases || [], content: seed.content || [], audit: [], sql: [] };
+  const exec = (sql, values, mode) => {
+    state.sql.push(sql);
+    if (sql.startsWith("INSERT INTO app_installs")) {
+      const [key, channel, version, district, country, first, last] = values;
+      const old = state.installs.get(key);
+      if (!old) { state.installs.set(key, { channel, version, district, country, first_seen: first, last_seen: last }); return { success: true, meta: { changes: 1 } }; }
+      if (old.last_seen < last) { Object.assign(old, { channel, version, last_seen: last, district: district === "unknown" ? old.district : district, country: country === "" ? old.country : country }); return { success: true, meta: { changes: 1 } }; }
+      return { success: true, meta: { changes: 0 } };
+    }
+    if (sql.startsWith("INSERT INTO analytics_daily")) { const k = values.join("|"); state.daily.set(k, (state.daily.get(k) || 0) + 1); return { success: true, meta: { changes: 1 } }; }
+    if (sql.startsWith("INSERT INTO audit_events")) { state.audit.push(values); return { success: true, meta: { changes: 1 } }; }
+    if (sql.includes("FROM release_drafts WHERE status = ?")) return { results: state.releases.filter((r) => r.status === values[0]) };
+    if (sql.includes("FROM content_drafts WHERE status = ? AND content_key = ?")) return { results: state.content.filter((c) => c.status === values[0] && c.content_key === values[1]) };
+    if (sql.startsWith("UPDATE release_drafts SET status = ?")) {
+      const row = state.releases.find((r) => String(r.id) === String(values[1]) && r.status === values[2]);
+      if (!row) return null;
+      row.status = values[0];
+      return { id: row.id, channel: row.channel, version: row.version };
+    }
+    if (sql.startsWith("UPDATE content_drafts SET status = ?")) {
+      const row = state.content.find((c) => String(c.id) === String(values[1]) && c.status === values[2] && c.content_key === values[3]);
+      if (!row) return null;
+      row.status = values[0];
+      return { id: row.id, content_key: row.content_key, locale: row.locale };
+    }
+    if (sql.includes("FROM app_installs") && sql.includes("COUNT(*) AS total, COALESCE(SUM(last_seen = ?)")) {
+      const rows = [...state.installs.values()];
+      const [today, week, month] = values;
+      return { total: rows.length, today: rows.filter((r) => r.last_seen === today).length, week: rows.filter((r) => r.last_seen >= week).length, month: rows.filter((r) => r.last_seen >= month).length, new_today: rows.filter((r) => r.first_seen === today).length };
+    }
+    if (sql.includes("GROUP BY district")) {
+      const groups = {};
+      for (const r of state.installs.values()) { groups[r.district] ||= { district: r.district, total: 0, active: 0 }; groups[r.district].total++; if (r.last_seen >= values[0]) groups[r.district].active++; }
+      return { results: Object.values(groups) };
+    }
+    return mode === "first" ? null : { results: [] };
+  };
+  return { state, prepare(sql) { return { bind(...values) { return { first: async () => exec(sql, values, "first"), run: async () => exec(sql, values, "run"), all: async () => exec(sql, values, "all") }; } }; } };
+}
+const ping = (body, cf, headers = {}) => {
+  const request = new Request(`${origin}/api/public/ping`, { method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  if (cf) Object.defineProperty(request, "cf", { value: cf });
+  return request;
+};
+const goodPing = { id: "0123456789abcdef0123456789abcdef", channel: "apk", version: "3.6.3" };
+
+test("district lookup returns only a district name from Cloudflare's approximate location", () => {
+  assert.equal(DISTRICTS.length, 64);
+  assert.deepEqual(districtFromCf({ country: "BD", city: "Gazipur" }), { district: "Gazipur", country: "BD" });
+  assert.equal(districtFromCf({ country: "BD", city: "Chittagong" }).district, "Chattogram");
+  assert.equal(districtFromCf({ country: "BD", city: "Cox's Bāzār" }).district, "Cox's Bazar");
+  assert.equal(districtFromCf({ country: "BD", city: "Sreepur", latitude: "24.20", longitude: "90.47" }).district, "Gazipur");
+  assert.equal(districtFromCf({ country: "BD", city: "Nowhere" }).district, "unknown");
+  assert.deepEqual(districtFromCf({ country: "SA", city: "Riyadh" }), { district: "abroad", country: "SA" });
+  assert.deepEqual(districtFromCf(undefined), { district: "unknown", country: "" });
+  for (const [name, , lat, lon] of DISTRICTS) assert.equal(districtFromCf({ country: "BD", latitude: String(lat), longitude: String(lon) }).district, name);
+});
+
+test("public ping stores one row per install per day and never the IP or the raw id", async () => {
+  const db = appDb();
+  const cf = { country: "BD", city: "Gazipur", latitude: "24.00", longitude: "90.42" };
+  const first = await worker.fetch(ping(goodPing, cf, { "CF-Connecting-IP": "203.0.113.77", Origin: "https://localhost" }), env(db));
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(first.headers.get("Set-Cookie"), null);
+  await worker.fetch(ping(goodPing, cf, { "CF-Connecting-IP": "203.0.113.77" }), env(db));
+  assert.equal(db.state.installs.size, 1);
+  assert.deepEqual([...db.state.daily.values()], [1]);
+  const [[key, row]] = [...db.state.installs.entries()];
+  assert.equal(row.district, "Gazipur");
+  assert.equal(row.channel, "apk");
+  const stored = JSON.stringify([key, row, [...db.state.daily.keys()]]);
+  assert.ok(!stored.includes("203.0.113.77"));
+  assert.ok(!stored.includes(goodPing.id));
+  assert.ok(!stored.includes("24.00") && !stored.includes("90.42"));
+});
+
+test("public ping rejects malformed, oversized and unknown-channel bodies without touching the database", async () => {
+  const db = appDb();
+  for (const body of ["not json", { ...goodPing, id: "short" }, { ...goodPing, channel: "ios" }, { ...goodPing, version: "3.6" }, { ...goodPing, extra: "x".repeat(500) }]) {
+    const response = await worker.fetch(ping(body), env(db));
+    assert.equal(response.status, 400);
+  }
+  assert.equal(db.state.installs.size, 0);
+  assert.equal(db.state.sql.length, 0);
+  assert.equal((await worker.fetch(new Request(`${origin}/api/public/ping`, { method: "OPTIONS" }), env(db))).status, 204);
+  assert.equal((await worker.fetch(new Request(`${origin}/api/public/unknown`), env(db))).status, 404);
+});
+
+test("public app-config exposes only published releases and published in-app notices", async () => {
+  const db = appDb({
+    releases: [
+      { id: 1, channel: "apk", version: "3.6.4", notes: "fix", status: "published", updated_at: "2027-01-02 00:00:00" },
+      { id: 2, channel: "apk", version: "3.10.0", notes: "big", status: "published", updated_at: "2027-01-01 00:00:00" },
+      { id: 3, channel: "pwa", version: "9.9.9", notes: "secret draft", status: "owner_approved", updated_at: "2027-01-03 00:00:00" },
+    ],
+    content: [
+      { id: 5, content_key: "app-notice", locale: "bn", title: "নোটিশ", body: "বার্তা", status: "published", updated_at: "2027-01-02 00:00:00" },
+      { id: 6, content_key: "app-notice", locale: "bn", title: "খসড়া", body: "গোপন", status: "draft", updated_at: "2027-01-02 00:00:00" },
+      { id: 7, content_key: "announcement", locale: "bn", title: "সাইট", body: "ওয়েবসাইট", status: "published", updated_at: "2027-01-02 00:00:00" },
+    ],
+  });
+  const response = await worker.fetch(new Request(`${origin}/api/public/app-config`), env(db));
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.releases.apk.version, "3.10.0"); // highest published version, not the most recent row
+  assert.equal(data.releases.pwa, undefined);
+  assert.deepEqual(data.notices.map((n) => n.id), [5]);
+  assert.ok(!JSON.stringify(data).includes("secret draft") && !JSON.stringify(data).includes("গোপন"));
+});
+
+test("publishing needs the owner session, same origin and a prior approval", async () => {
+  const db = appDb({
+    releases: [{ id: 1, channel: "apk", version: "3.6.4", notes: "", status: "draft" }, { id: 2, channel: "pwa", version: "3.6.4", notes: "", status: "owner_approved" }],
+    content: [{ id: 5, content_key: "app-notice", locale: "bn", title: "t", body: "b", status: "owner_approved" }, { id: 7, content_key: "announcement", locale: "bn", title: "t", body: "b", status: "owner_approved" }],
+  });
+  const token = await session();
+  const call = (path, headers) => worker.fetch(new Request(`${origin}${path}`, { method: "POST", headers, body: "{}" }), env(db));
+  const owner = { Origin: origin, Cookie: `__Host-admin_session=${token}`, "Content-Type": "application/json" };
+  assert.equal((await call("/api/admin/releases/2/publish", { Origin: origin })).status, 401);
+  assert.equal((await call("/api/admin/releases/2/publish", { ...owner, Origin: "https://evil.example" })).status, 403);
+  assert.equal((await call("/api/admin/releases/1/publish", owner)).status, 404); // still a draft
+  const published = await call("/api/admin/releases/2/publish", owner);
+  assert.equal(published.status, 200);
+  assert.equal((await published.json()).published, true);
+  assert.equal(db.state.releases[1].status, "published");
+  assert.equal((await call("/api/admin/releases/2/withdraw", owner)).status, 200);
+  assert.equal(db.state.releases[1].status, "rolled_back");
+  assert.equal((await call("/api/admin/content/5/publish", owner)).status, 200);
+  assert.equal((await call("/api/admin/content/7/publish", owner)).status, 404); // website announcements cannot be published
+  assert.equal((await call("/api/admin/content/5/archive", owner)).status, 200);
+  assert.deepEqual(db.state.audit.map((a) => a[1]), ["release.publish", "release.withdraw", "notice.publish", "notice.archive"]);
+});
+
+test("user statistics are owner-only and report totals and districts", async () => {
+  const db = appDb();
+  await worker.fetch(ping(goodPing, { country: "BD", city: "Gazipur" }), env(db));
+  await worker.fetch(ping({ ...goodPing, id: "ffffffffffffffffffffffffffffffff", channel: "pwa" }, { country: "BD", city: "Dhaka" }), env(db));
+  assert.equal((await worker.fetch(new Request(`${origin}/api/admin/users`), env(db))).status, 401);
+  const response = await worker.fetch(new Request(`${origin}/api/admin/users`, { headers: { Cookie: `__Host-admin_session=${await session()}` } }), env(db));
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.deepEqual(data.totals, { total: 2, today: 2, week: 2, month: 2, inactive: 0, newToday: 2 });
+  assert.deepEqual(data.districts.map((d) => d.name).sort(), ["গাজীপুর", "ঢাকা"]);
+});
