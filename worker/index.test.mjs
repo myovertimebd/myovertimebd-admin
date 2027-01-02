@@ -53,12 +53,21 @@ const env = (db = mockDb()) => ({
 });
 function cookieHeader(cookieLine) { return cookieLine.split(";")[0]; }
 
-async function makePasswordHash(password) {
+// Cloudflare's production Workers reject PBKDF2 above 100,000 iterations, but Node and local
+// `wrangler dev` do not. Make this test runtime behave like production so the fault cannot hide.
+const nativeDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+crypto.subtle.deriveBits = (algorithm, ...rest) => {
+  if (algorithm?.name === "PBKDF2" && algorithm.iterations > 100000) {
+    return Promise.reject(new DOMException(`Pbkdf2 failed: iteration counts above 100000 are not supported (requested ${algorithm.iterations}).`, "NotSupportedError"));
+  }
+  return nativeDeriveBits(algorithm, ...rest);
+};
+async function makePasswordHash(password, iterations = 10000) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-  const digest = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" }, key, 256));
+  const digest = new Uint8Array(await nativeDeriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, key, 256));
   const b64url = (bytes) => Buffer.from(bytes).toString("base64url");
-  return `pbkdf2-sha256$200000$${b64url(salt)}$${b64url(digest)}`;
+  return `pbkdf2-sha256$${iterations}$${b64url(salt)}$${b64url(digest)}`;
 }
 
 async function withMockGithub(userId = ownerId, login = ownerLogin, callback) {
@@ -231,6 +240,33 @@ test("password sign-in fails closed when the daily counter cannot be read", asyn
   }), vars);
   assert.equal(response.status, 429);
   assert.equal(response.headers.get("Set-Cookie"), null);
+});
+
+test("a hash the production runtime cannot compute is reported as a setup fault, not a wrong password", async () => {
+  for (const iterations of [310000, 100001]) {
+    const db = mockDb();
+    const vars = env(db);
+    vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+    vars.ADMIN_PASSWORD_HASH = await makePasswordHash("482915", iterations);
+    const response = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+      method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "myovertimebd@gmail.com", password: "482915" }),
+    }), vars);
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /ADMIN_PASSWORD_HASH/);
+    assert.equal(db.state.passwordTries, 0, "a setup fault must not use up a try");
+  }
+});
+
+test("hashes at the production ceiling work, and pasted spaces or line breaks are ignored", async () => {
+  const vars = env();
+  vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+  vars.ADMIN_PASSWORD_HASH = `  ${await makePasswordHash("482915", 100000)}\n`;
+  const response = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "myovertimebd@gmail.com", password: "482915" }),
+  }), vars);
+  assert.equal(response.status, 200);
 });
 
 test("logout clears the app session cookie", async () => {

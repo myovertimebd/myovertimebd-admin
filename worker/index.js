@@ -161,21 +161,33 @@ function randomState() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return base64url(bytes);
 }
-async function verifyPasswordHash(password, encoded) {
-  if (typeof encoded !== "string") return false;
-  const [scheme, iterationsText, saltText, digestText, extra] = encoded.split("$");
+// Cloudflare's production Workers refuse PBKDF2 above 100,000 iterations (local `wrangler dev` does not),
+// so a hash outside this range can never be checked there. Such a hash is reported as a setup
+// problem (503) instead of "wrong password".
+const PBKDF2_MIN_ITERATIONS = 10000;
+const PBKDF2_MAX_ITERATIONS = 100000;
+const PASSWORD_HASH_INVALID_MESSAGE = "Cloudflare-\u098f \u09b0\u09be\u0996\u09be ADMIN_PASSWORD_HASH \u098f\u0987 server-\u098f \u099a\u09b2\u09c7 \u09a8\u09be\u0964 admin-PIN-tool-v2 \u09a6\u09bf\u09af\u09bc\u09c7 \u09a8\u09a4\u09c1\u09a8 hash \u09ac\u09be\u09a8\u09bf\u09af\u09bc\u09c7 \u0986\u09ac\u09be\u09b0 \u09ac\u09b8\u09be\u09a8\u0964";
+function parsePasswordHash(encoded) {
+  if (typeof encoded !== "string") return null;
+  const [scheme, iterationsText, saltText, digestText, extra] = encoded.trim().split("$");
   const iterations = Number(iterationsText);
-  if (scheme !== "pbkdf2-sha256" || extra !== undefined || !Number.isInteger(iterations) || iterations < 200000 || iterations > 600000 || !saltText || !digestText) return false;
+  if (scheme !== "pbkdf2-sha256" || extra !== undefined || !Number.isInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS || !saltText || !digestText) return null;
   try {
-    const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
-    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: decodeBase64url(saltText), iterations, hash: "SHA-256" }, key, 256);
-    const actual = new Uint8Array(bits);
+    const salt = decodeBase64url(saltText);
     const expected = decodeBase64url(digestText);
-    if (actual.length !== expected.length) return false;
-    let mismatch = 0;
-    for (let i = 0; i < actual.length; i++) mismatch |= actual[i] ^ expected[i];
-    return mismatch === 0;
-  } catch { return false; }
+    if (salt.length < 8 || expected.length !== 32) return null;
+    return { iterations, salt, expected };
+  } catch { return null; }
+}
+// Throws when the runtime cannot compute the hash at all; returns true/false otherwise.
+async function verifyPasswordHash(password, parsed) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: parsed.salt, iterations: parsed.iterations, hash: "SHA-256" }, key, 256);
+  const actual = new Uint8Array(bits);
+  if (actual.length !== parsed.expected.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < actual.length; i++) mismatch |= actual[i] ^ parsed.expected[i];
+  return mismatch === 0;
 }
 // Wrong email/password tries allowed per 24 hours, counted over every address together.
 // With a 6-digit PIN (1,000,000 combinations) this keeps guessing impractical.
@@ -186,6 +198,8 @@ const PASSWORD_TRIES_MESSAGE = "\u0986\u099c \u0985\u09a8\u09c7\u0995\u09ac\u09b
 async function passwordLogin(request, env) {
   if (!exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
   if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD_HASH || !env.SESSION_SECRET) return json({ error: "Email/password sign-in is not configured" }, 503);
+  const parsedHash = parsePasswordHash(env.ADMIN_PASSWORD_HASH);
+  if (!parsedHash) return json({ error: PASSWORD_HASH_INVALID_MESSAGE }, 503);
   let body;
   try { body = await request.json(); } catch { return json({ error: "Invalid request" }, 400); }
   const email = String(body.email || "").trim().toLowerCase();
@@ -205,7 +219,12 @@ async function passwordLogin(request, env) {
     const reserved = await env.DB.prepare("INSERT INTO auth_login_attempts (ip_hash, attempts, window_started, locked_until) VALUES (?1, 1, ?2, 0) ON CONFLICT(ip_hash) DO UPDATE SET attempts = CASE WHEN window_started < ?3 THEN 1 ELSE attempts + 1 END, window_started = CASE WHEN window_started < ?3 THEN ?2 ELSE window_started END RETURNING attempts").bind(PASSWORD_TRIES_KEY, now, now - PASSWORD_TRIES_WINDOW_SECONDS).first();
     const usedTries = Number(reserved?.attempts);
     if (!Number.isInteger(usedTries) || usedTries > PASSWORD_TRIES_PER_DAY) return json({ error: PASSWORD_TRIES_MESSAGE }, 429);
-    const passwordValid = await verifyPasswordHash(password, env.ADMIN_PASSWORD_HASH);
+    let passwordValid;
+    try { passwordValid = await verifyPasswordHash(password, parsedHash); } catch {
+      // The server could not compute the hash: a setup fault, not a wrong guess, so the try is given back.
+      await env.DB.prepare("UPDATE auth_login_attempts SET attempts = MAX(attempts - 1, 0) WHERE ip_hash = ?").bind(PASSWORD_TRIES_KEY).run();
+      return json({ error: PASSWORD_HASH_INVALID_MESSAGE }, 503);
+    }
     if (email !== env.ADMIN_EMAIL.trim().toLowerCase() || !passwordValid) {
       const attempts = !attempt || attempt.window_started < now - 900 ? 1 : Number(attempt.attempts) + 1;
       const windowStarted = attempts === 1 ? now : attempt.window_started;
