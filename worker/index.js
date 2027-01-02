@@ -13,6 +13,14 @@ const enc = new TextEncoder();
 // Called by the web app and the APK. They never read cookies or sessions and
 // return only information that is meant for every user, so any origin may call them.
 const NOTICE_KEY = "app-notice";
+// Announcement banner shown at the top of the main website (myovertimebd.com). One is live at a time.
+const BANNER_KEY = "announcement";
+const BANNER_MAX_TITLE = 80;
+const BANNER_MAX_BODY = 300;
+// The running line on the app's home screen. The title stores the two switches, the body the owner's sentence.
+const TICKER_KEY = "app-ticker";
+const TICKER_MAX_TEXT = 160;
+const TICKER_FLAGS_RE = /^pay=([01]);holiday=([01])$/;
 const INSTALL_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const PUBLIC_CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -34,10 +42,15 @@ function bdDay(offsetDays = 0, now = Date.now()) {
   return new Date(now + 6 * 3600 * 1000 + offsetDays * 86400 * 1000).toISOString().slice(0, 10);
 }
 async function publicAppConfig(env) {
-  const [released, notices] = await Promise.all([
+  const [released, notices, tickers] = await Promise.all([
     env.DB.prepare("SELECT channel, version, notes, updated_at FROM release_drafts WHERE status = ? ORDER BY updated_at DESC LIMIT 60").bind("published").all(),
     env.DB.prepare("SELECT id, locale, title, body, updated_at FROM content_drafts WHERE status = ? AND content_key = ? ORDER BY updated_at DESC, id DESC LIMIT 5").bind("published", NOTICE_KEY).all(),
+    env.DB.prepare("SELECT id, title, body, updated_at FROM content_drafts WHERE status = ? AND content_key = ? ORDER BY updated_at DESC, id DESC LIMIT 1").bind("published", TICKER_KEY).all(),
   ]);
+  const tickerRow = (tickers.results || [])[0];
+  const tickerFlags = tickerRow ? TICKER_FLAGS_RE.exec(String(tickerRow.title || "")) : null;
+  const tickerText = tickerRow ? String(tickerRow.body || "").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, TICKER_MAX_TEXT) : "";
+  const ticker = tickerFlags && tickerText ? { id: tickerRow.id, text: tickerText, pay: tickerFlags[1] === "1", holiday: tickerFlags[2] === "1", at: tickerRow.updated_at } : null;
   const releases = {};
   for (const row of released.results || []) {
     if (!CHANNELS.has(row.channel) || !VERSION_RE.test(String(row.version))) continue;
@@ -47,6 +60,7 @@ async function publicAppConfig(env) {
   }
   return json({
     releases,
+    ticker,
     notices: (notices.results || []).map((n) => ({ id: n.id, locale: n.locale, title: n.title, body: String(n.body || "").slice(0, 1500), at: n.updated_at })),
   }, 200, PUBLIC_CORS);
 }
@@ -83,10 +97,19 @@ async function publicPing(request, env) {
   }
   return json({ ok: true }, 200, PUBLIC_CORS);
 }
+// The main website reads this to show its announcement banner. Plain text only; the site never
+// inserts it as HTML. Browsers may keep the answer for two minutes to spare the Worker.
+async function publicSiteBanner(env) {
+  const found = await env.DB.prepare("SELECT id, title, body, updated_at FROM content_drafts WHERE status = ? AND content_key = ? ORDER BY updated_at DESC, id DESC LIMIT 1").bind("published", BANNER_KEY).all();
+  const row = (found.results || [])[0];
+  const banner = row ? { id: row.id, title: String(row.title || "").slice(0, BANNER_MAX_TITLE), body: String(row.body || "").slice(0, BANNER_MAX_BODY), at: row.updated_at } : null;
+  return json({ banner }, 200, { ...PUBLIC_CORS, "Cache-Control": "public, max-age=120" });
+}
 async function handlePublic(request, env, url) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: PUBLIC_CORS });
   try {
     if (url.pathname === "/api/public/app-config" && request.method === "GET") return await publicAppConfig(env);
+    if (url.pathname === "/api/public/site-banner" && request.method === "GET") return await publicSiteBanner(env);
     if (url.pathname === "/api/public/ping" && request.method === "POST") return await publicPing(request, env);
     return json({ error: "Not found" }, 404, PUBLIC_CORS);
   } catch {
@@ -402,6 +425,8 @@ export default {
         const title = String(body.title || "").trim();
         const text = String(body.body || "").trim();
         if (!/^[a-z0-9._-]{2,80}$/i.test(key) || !["bn", "en"].includes(locale) || !title || title.length > 160 || !text || text.length > 5000) return json({ error: "Invalid content key, locale, title, or body" }, 400);
+        if (key === TICKER_KEY && (!TICKER_FLAGS_RE.test(title) || text.length > TICKER_MAX_TEXT || /[<>\n\r]/.test(text))) return json({ error: `Ticker text must be one plain line of at most ${TICKER_MAX_TEXT} characters` }, 400);
+        if (key === BANNER_KEY && (title.length > BANNER_MAX_TITLE || text.length > BANNER_MAX_BODY)) return json({ error: `Banner is too long (title ${BANNER_MAX_TITLE}, text ${BANNER_MAX_BODY} characters at most)` }, 400);
         const inserted = await env.DB.prepare(
           "INSERT INTO content_drafts (content_key, locale, title, body, status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 'draft', ?, datetime('now'), datetime('now')) RETURNING id"
         ).bind(key, locale, title, text, actor).first();
@@ -419,15 +444,19 @@ export default {
         return json({ ...result, status: "owner_approved", published: false });
       }
 
-      // Only in-app notices can be published; website announcements have no publishing pipeline yet.
+      // In-app notices, the website announcement banner and the app's running line are published the same way:
+      // draft -> owner approval -> publish. "archive" takes a published one down again.
       const contentAction = url.pathname.match(/^\/api\/admin\/content\/(\d+)\/(publish|archive)$/);
       if (contentAction && request.method === "POST") {
         const publish = contentAction[2] === "publish";
         const result = await env.DB.prepare(
-          "UPDATE content_drafts SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ? AND content_key = ? RETURNING id, content_key, locale"
-        ).bind(publish ? "published" : "archived", contentAction[1], publish ? "owner_approved" : "published", NOTICE_KEY).first();
-        if (!result) return json({ error: publish ? "Notice not found or not approved yet" : "Notice not found or not published" }, 404);
-        await audit(env, actor, publish ? "notice.publish" : "notice.archive", `${result.content_key}:${result.locale}:${result.id}`);
+          "UPDATE content_drafts SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ? AND content_key IN (?, ?, ?) RETURNING id, content_key, locale"
+        ).bind(publish ? "published" : "archived", contentAction[1], publish ? "owner_approved" : "published", NOTICE_KEY, BANNER_KEY, TICKER_KEY).first();
+        if (!result) return json({ error: publish ? "Not found or not approved yet" : "Not found or not published" }, 404);
+        const kind = result.content_key === BANNER_KEY ? "banner" : result.content_key === TICKER_KEY ? "ticker" : "notice";
+        // Only one banner and one running line are live at a time: publishing a new one takes the earlier ones down.
+        if (publish && kind !== "notice") await env.DB.prepare("UPDATE content_drafts SET status = 'archived', updated_at = datetime('now') WHERE content_key = ? AND status = 'published' AND id != ?").bind(result.content_key, result.id).run();
+        await audit(env, actor, `${kind}.${publish ? "publish" : "archive"}`, `${result.content_key}:${result.locale}:${result.id}`);
         return json({ ...result, status: publish ? "published" : "archived", published: publish });
       }
 

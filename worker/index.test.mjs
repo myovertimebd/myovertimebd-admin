@@ -303,10 +303,14 @@ function appDb(seed = {}) {
       return { id: row.id, channel: row.channel, version: row.version };
     }
     if (sql.startsWith("UPDATE content_drafts SET status = ?")) {
-      const row = state.content.find((c) => String(c.id) === String(values[1]) && c.status === values[2] && c.content_key === values[3]);
+      const row = state.content.find((c) => String(c.id) === String(values[1]) && c.status === values[2] && values.slice(3).includes(c.content_key));
       if (!row) return null;
       row.status = values[0];
       return { id: row.id, content_key: row.content_key, locale: row.locale };
+    }
+    if (sql.startsWith("UPDATE content_drafts SET status = 'archived'")) {
+      for (const c of state.content) if (c.content_key === values[0] && c.status === "published" && String(c.id) !== String(values[1])) c.status = "archived";
+      return { success: true };
     }
     if (sql.includes("FROM app_installs") && sql.includes("COUNT(*) AS total, COALESCE(SUM(last_seen = ?)")) {
       const rows = [...state.installs.values()];
@@ -412,9 +416,53 @@ test("publishing needs the owner session, same origin and a prior approval", asy
   assert.equal((await call("/api/admin/releases/2/withdraw", owner)).status, 200);
   assert.equal(db.state.releases[1].status, "rolled_back");
   assert.equal((await call("/api/admin/content/5/publish", owner)).status, 200);
-  assert.equal((await call("/api/admin/content/7/publish", owner)).status, 404); // website announcements cannot be published
   assert.equal((await call("/api/admin/content/5/archive", owner)).status, 200);
   assert.deepEqual(db.state.audit.map((a) => a[1]), ["release.publish", "release.withdraw", "notice.publish", "notice.archive"]);
+});
+
+test("the website banner: approve, publish, one live at a time, take down; only published text is public", async () => {
+  const db = appDb({
+    content: [
+      { id: 7, content_key: "announcement", locale: "bn", title: "পুরোনো ব্যানার", body: "আগের ঘোষণা", status: "published", updated_at: "2027-01-01 00:00:00" },
+      { id: 8, content_key: "announcement", locale: "bn", title: "নতুন ব্যানার", body: "নতুন ঘোষণা", status: "owner_approved", updated_at: "2027-01-02 00:00:00" },
+      { id: 9, content_key: "announcement", locale: "bn", title: "গোপন খসড়া", body: "গোপন", status: "draft", updated_at: "2027-01-03 00:00:00" },
+      { id: 5, content_key: "app-notice", locale: "bn", title: "অ্যাপ নোটিশ", body: "b", status: "published", updated_at: "2027-01-02 00:00:00" },
+      { id: 4, content_key: "other-key", locale: "bn", title: "t", body: "b", status: "owner_approved", updated_at: "2027-01-02 00:00:00" },
+    ],
+  });
+  const token = await session();
+  const owner = { Origin: origin, Cookie: `__Host-admin_session=${token}`, "Content-Type": "application/json" };
+  const call = (path, headers) => worker.fetch(new Request(`${origin}${path}`, { method: "POST", headers, body: "{}" }), env(db));
+  const banner = async () => {
+    const response = await worker.fetch(new Request(`${origin}/api/public/site-banner`, { headers: { Origin: "https://myovertimebd.com" } }), env(db));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
+    return (await response.json()).banner;
+  };
+  assert.equal((await banner()).id, 7);
+  assert.equal((await call("/api/admin/content/8/publish", { Origin: origin })).status, 401); // no session
+  assert.equal((await call("/api/admin/content/9/publish", owner)).status, 404); // still a draft
+  assert.equal((await call("/api/admin/content/4/publish", owner)).status, 404); // unknown kind of content
+  assert.equal((await call("/api/admin/content/8/publish", owner)).status, 200);
+  const live = await banner();
+  assert.deepEqual([live.id, live.title, live.body], [8, "নতুন ব্যানার", "নতুন ঘোষণা"]);
+  assert.equal(db.state.content.find((c) => c.id === 7).status, "archived", "the earlier banner is taken down");
+  assert.equal(db.state.content.find((c) => c.id === 5).status, "published", "in-app notices are not touched");
+  assert.equal((await call("/api/admin/content/8/archive", owner)).status, 200);
+  assert.equal(await banner(), null);
+  assert.deepEqual(db.state.audit.map((a) => a[1]), ["banner.publish", "banner.archive"]);
+});
+
+test("a banner draft that is too long is refused", async () => {
+  const db = mockDb();
+  const token = await session();
+  const post = (body) => worker.fetch(new Request(`${origin}/api/admin/content`, {
+    method: "POST", headers: { Origin: origin, Cookie: `__Host-admin_session=${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), env(db));
+  assert.equal((await post({ content_key: "announcement", locale: "bn", title: "ঠিক আছে", body: "ছোট বার্তা" })).status, 201);
+  assert.equal((await post({ content_key: "announcement", locale: "bn", title: "ক".repeat(81), body: "ছোট বার্তা" })).status, 400);
+  assert.equal((await post({ content_key: "announcement", locale: "bn", title: "ঠিক আছে", body: "ক".repeat(301) })).status, 400);
+  assert.equal((await post({ content_key: "app-notice", locale: "bn", title: "ঠিক আছে", body: "ক".repeat(301) })).status, 201); // notices keep their own limit
 });
 
 test("user statistics are owner-only and report totals and districts", async () => {
@@ -427,4 +475,65 @@ test("user statistics are owner-only and report totals and districts", async () 
   const data = await response.json();
   assert.deepEqual(data.totals, { total: 2, today: 2, week: 2, month: 2, inactive: 0, newToday: 2 });
   assert.deepEqual(data.districts.map((d) => d.name).sort(), ["গাজীপুর", "ঢাকা"]);
+});
+
+test("the app's running line: one plain line, published like a notice, one live at a time, public only when published", async () => {
+  const db = appDb({
+    content: [
+      { id: 11, content_key: "app-ticker", locale: "bn", title: "pay=1;holiday=1", body: "পুরোনো লেখা", status: "published", updated_at: "2027-01-01 00:00:00" },
+      { id: 12, content_key: "app-ticker", locale: "bn", title: "pay=1;holiday=0", body: "  নতুন   বছরের <b>শুভেচ্ছা</b> ", status: "owner_approved", updated_at: "2027-01-02 00:00:00" },
+      { id: 13, content_key: "app-ticker", locale: "bn", title: "pay=1;holiday=1", body: "গোপন খসড়া", status: "draft", updated_at: "2027-01-03 00:00:00" },
+      { id: 5, content_key: "app-notice", locale: "bn", title: "নোটিশ", body: "b", status: "published", updated_at: "2027-01-02 00:00:00" },
+      { id: 7, content_key: "announcement", locale: "bn", title: "ব্যানার", body: "b", status: "published", updated_at: "2027-01-02 00:00:00" },
+    ],
+  });
+  const token = await session();
+  const owner = { Origin: origin, Cookie: `__Host-admin_session=${token}`, "Content-Type": "application/json" };
+  const call = (path, headers) => worker.fetch(new Request(`${origin}${path}`, { method: "POST", headers, body: "{}" }), env(db));
+  const config = async () => {
+    const response = await worker.fetch(new Request(`${origin}/api/public/app-config`), env(db));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let data = await config();
+  assert.deepEqual([data.ticker.id, data.ticker.text, data.ticker.pay, data.ticker.holiday], [11, "পুরোনো লেখা", true, true]);
+  assert.deepEqual(data.notices.map((n) => n.id), [5], "the running line never shows up as a notice");
+
+  assert.equal((await call("/api/admin/content/12/publish", { Origin: origin })).status, 401); // no session
+  assert.equal((await call("/api/admin/content/13/publish", owner)).status, 404); // still a draft
+  assert.equal((await call("/api/admin/content/12/publish", owner)).status, 200);
+  data = await config();
+  assert.deepEqual([data.ticker.id, data.ticker.text, data.ticker.pay, data.ticker.holiday], [12, "নতুন বছরের bশুভেচ্ছা/b", true, false]);
+  assert.equal(db.state.content.find((c) => c.id === 11).status, "archived", "the earlier line is taken down");
+  assert.equal(db.state.content.find((c) => c.id === 5).status, "published", "notices are not touched");
+  assert.equal(db.state.content.find((c) => c.id === 7).status, "published", "the website banner is not touched");
+  assert.ok(!JSON.stringify(data).includes("গোপন"));
+
+  assert.equal((await call("/api/admin/content/12/archive", owner)).status, 200);
+  assert.equal((await config()).ticker, null, "stopped: the app goes back to its built-in line");
+  assert.deepEqual(db.state.audit.map((a) => a[1]), ["ticker.publish", "ticker.archive"]);
+});
+
+test("a running-line draft must be one short plain line with valid switches", async () => {
+  const db = mockDb();
+  const token = await session();
+  const post = (body) => worker.fetch(new Request(`${origin}/api/admin/content`, {
+    method: "POST", headers: { Origin: origin, Cookie: `__Host-admin_session=${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), env(db));
+  const draft = (over) => ({ content_key: "app-ticker", locale: "bn", title: "pay=1;holiday=1", body: "আজকের কাজ সেভ করতে ভুলবেন না!", ...over });
+  assert.equal((await post(draft())).status, 201);
+  assert.equal((await post(draft({ title: "pay=0;holiday=0" }))).status, 201);
+  assert.equal((await post(draft({ title: "কিছু একটা" }))).status, 400);
+  assert.equal((await post(draft({ title: "pay=2;holiday=1" }))).status, 400);
+  assert.equal((await post(draft({ body: "ক".repeat(161) }))).status, 400);
+  assert.equal((await post(draft({ body: "ক".repeat(160) }))).status, 201);
+  assert.equal((await post(draft({ body: "প্রথম লাইন\nদ্বিতীয় লাইন" }))).status, 400);
+  assert.equal((await post(draft({ body: "<b>মোটা</b>" }))).status, 400);
+  assert.equal((await post(draft({ body: "   " }))).status, 400);
+});
+
+test("a stored running line with broken switches is never sent to the app", async () => {
+  const db = appDb({ content: [{ id: 11, content_key: "app-ticker", locale: "bn", title: "ভাঙা", body: "লেখা", status: "published", updated_at: "2027-01-01 00:00:00" }] });
+  const response = await worker.fetch(new Request(`${origin}/api/public/app-config`), env(db));
+  assert.equal((await response.json()).ticker, null);
 });
