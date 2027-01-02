@@ -16,7 +16,7 @@ async function session(id = ownerId, login = ownerLogin, secret = sessionSecret,
   return `${payload}.${sig}`;
 }
 function mockDb() {
-  const state = { statements: [], audit: [] };
+  const state = { statements: [], audit: [], passwordTries: 0 };
   return {
     state,
     prepare(sql) {
@@ -25,13 +25,18 @@ function mockDb() {
           return {
             async first() {
               state.statements.push({ sql, values });
+              if (sql.includes("INTO auth_login_attempts") && sql.includes("RETURNING attempts")) return { attempts: ++state.passwordTries };
               if (sql.includes("INSERT INTO release_drafts")) return { id: 7 };
               if (sql.includes("INSERT INTO content_drafts")) return { id: 9 };
               if (sql.includes("UPDATE content_drafts")) return { id: 9, content_key: "announcement", locale: "bn" };
               if (sql.includes("UPDATE release_drafts")) return { id: 7, channel: "apk", version: "3.7.0" };
               return null;
             },
-            async run() { state.statements.push({ sql, values }); state.audit.push(values); return { success: true }; },
+            async run() {
+              state.statements.push({ sql, values }); state.audit.push(values);
+              if (sql.includes("MAX(attempts - 1, 0)")) state.passwordTries = Math.max(state.passwordTries - 1, 0);
+              return { success: true };
+            },
             async all() { state.statements.push({ sql, values }); return { results: [] }; },
           };
         },
@@ -185,6 +190,47 @@ test("password sign-in enforces same-origin and rejects unknown owner credential
     body: JSON.stringify({ email: "intruder@example.com", password: "wrong-password" }),
   }), vars);
   assert.equal(wrongPassword.status, 401);
+});
+
+test("a 6-digit PIN signs in, and wrong tries are capped per day across all addresses", async () => {
+  const db = mockDb();
+  const vars = env(db);
+  vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+  vars.ADMIN_PASSWORD_HASH = await makePasswordHash("482915");
+  const attempt = (password, ip) => worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    body: JSON.stringify({ email: "myovertimebd@gmail.com", password }),
+  }), vars);
+
+  const good = await attempt("482915", "203.0.113.1");
+  assert.equal(good.status, 200);
+  assert.equal(db.state.passwordTries, 0, "a correct sign-in gives its try back");
+
+  // Ten wrong guesses, each from a different address (so the per-address lock never triggers).
+  for (let i = 0; i < 10; i++) assert.equal((await attempt(String(100000 + i), `198.51.100.${i}`)).status, 401);
+  assert.equal(db.state.passwordTries, 10);
+
+  // From here on nothing is checked any more, not even the correct PIN, from any address.
+  const blockedWrong = await attempt("100099", "198.51.100.200");
+  assert.equal(blockedWrong.status, 429);
+  const blockedRight = await attempt("482915", "203.0.113.1");
+  assert.equal(blockedRight.status, 429);
+  assert.equal(blockedRight.headers.get("Set-Cookie"), null);
+});
+
+test("password sign-in fails closed when the daily counter cannot be read", async () => {
+  const db = mockDb();
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => sql.includes("RETURNING attempts") ? { bind: () => ({ first: async () => null }) } : prepare(sql);
+  const vars = env(db);
+  vars.ADMIN_EMAIL = "myovertimebd@gmail.com";
+  vars.ADMIN_PASSWORD_HASH = await makePasswordHash("482915");
+  const response = await worker.fetch(new Request(`${origin}/auth/password/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "myovertimebd@gmail.com", password: "482915" }),
+  }), vars);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Set-Cookie"), null);
 });
 
 test("logout clears the app session cookie", async () => {

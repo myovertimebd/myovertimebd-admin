@@ -5,7 +5,8 @@ const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const OWNER_GITHUB_ID = "356320811"; // immutable numeric ID for the approved owner account
 const SESSION_COOKIE = "__Host-admin_session";
 const STATE_COOKIE = "__Host-admin_oauth_state";
-const SESSION_TTL_SECONDS = 8 * 60 * 60;
+// 30 days: the owner signs in about once a month on a trusted device. Sign out ends it at once.
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const enc = new TextEncoder();
 
 // ---- Public app endpoints (/api/public/*) ----------------------------------
@@ -176,6 +177,12 @@ async function verifyPasswordHash(password, encoded) {
     return mismatch === 0;
   } catch { return false; }
 }
+// Wrong email/password tries allowed per 24 hours, counted over every address together.
+// With a 6-digit PIN (1,000,000 combinations) this keeps guessing impractical.
+const PASSWORD_TRIES_PER_DAY = 10;
+const PASSWORD_TRIES_WINDOW_SECONDS = 24 * 60 * 60;
+const PASSWORD_TRIES_KEY = "all-addresses";
+const PASSWORD_TRIES_MESSAGE = "\u0986\u099c \u0985\u09a8\u09c7\u0995\u09ac\u09be\u09b0 \u09ad\u09c1\u09b2 password \u09a6\u09c7\u0993\u09df\u09be \u09b9\u09df\u09c7\u099b\u09c7\u0964 \u09e8\u09ea \u0998\u09a3\u09cd\u099f\u09be password sign-in \u09ac\u09a8\u09cd\u09a7; GitHub \u09a6\u09bf\u09df\u09c7 sign in \u0995\u09b0\u09c1\u09a8\u0964";
 async function passwordLogin(request, env) {
   if (!exactOrigin(request, env)) return json({ error: "Origin not allowed" }, 403);
   if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD_HASH || !env.SESSION_SECRET) return json({ error: "Email/password sign-in is not configured" }, 503);
@@ -192,6 +199,12 @@ async function passwordLogin(request, env) {
     await env.DB.prepare("DELETE FROM auth_login_attempts WHERE window_started < ?").bind(now - 86400).run();
     const attempt = await env.DB.prepare("SELECT attempts, window_started, locked_until FROM auth_login_attempts WHERE ip_hash = ?").bind(ipHash).first();
     if (attempt?.locked_until > now) return json({ error: "Too many attempts. Try again in 15 minutes." }, 429);
+    // Daily cap over ALL addresses together, so a short PIN cannot be guessed by switching IPs.
+    // The try is counted atomically BEFORE the password is checked (parallel requests cannot slip past);
+    // a correct sign-in gives its try back. GitHub sign-in is not affected by this cap.
+    const reserved = await env.DB.prepare("INSERT INTO auth_login_attempts (ip_hash, attempts, window_started, locked_until) VALUES (?1, 1, ?2, 0) ON CONFLICT(ip_hash) DO UPDATE SET attempts = CASE WHEN window_started < ?3 THEN 1 ELSE attempts + 1 END, window_started = CASE WHEN window_started < ?3 THEN ?2 ELSE window_started END RETURNING attempts").bind(PASSWORD_TRIES_KEY, now, now - PASSWORD_TRIES_WINDOW_SECONDS).first();
+    const usedTries = Number(reserved?.attempts);
+    if (!Number.isInteger(usedTries) || usedTries > PASSWORD_TRIES_PER_DAY) return json({ error: PASSWORD_TRIES_MESSAGE }, 429);
     const passwordValid = await verifyPasswordHash(password, env.ADMIN_PASSWORD_HASH);
     if (email !== env.ADMIN_EMAIL.trim().toLowerCase() || !passwordValid) {
       const attempts = !attempt || attempt.window_started < now - 900 ? 1 : Number(attempt.attempts) + 1;
@@ -201,6 +214,7 @@ async function passwordLogin(request, env) {
       return json({ error: attempts >= 5 ? "Too many attempts. Try again in 15 minutes." : "Email or password is incorrect" }, attempts >= 5 ? 429 : 401);
     }
     await env.DB.prepare("DELETE FROM auth_login_attempts WHERE ip_hash = ?").bind(ipHash).run();
+    await env.DB.prepare("UPDATE auth_login_attempts SET attempts = MAX(attempts - 1, 0) WHERE ip_hash = ?").bind(PASSWORD_TRIES_KEY).run();
     const session = await signSession({ id: OWNER_GITHUB_ID, login: "myovertimebd" }, env.SESSION_SECRET);
     const headers = new Headers({ "Cache-Control": "no-store" });
     headers.append("Set-Cookie", cookie(SESSION_COOKIE, session, SESSION_TTL_SECONDS));
