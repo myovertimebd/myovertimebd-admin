@@ -32,3 +32,7 @@ cmp index.html public/index.html
 4. Ensure dashboard changes have completed. Push the tested source update to `main`; the source build will deploy the email/password UI and endpoint. Preview environment stays unset.
 
 Do not add secrets to `wrangler.toml`, GitHub source, this README, or a public issue. No card, Cloudflare Zero Trust, or Cloudflare Access setup is needed.
+
+## App control (added 2 Jan 2027)
+
+Public endpoints for the app (`/api/public/app-config`, `/api/public/ping`), release/notice publishing and anonymous user counts by district. Requires D1 migration `worker/migrations/0003-app-installs.sql` **before** deploying. Details, stored fields and limits: `APP-CONTROL-BN.md`.
